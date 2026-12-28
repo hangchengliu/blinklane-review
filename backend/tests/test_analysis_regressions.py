@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from backend.app.analysis.pipeline import _read_repeater_energies
 from backend.app.analysis.signals import detect_turn_signal
 from backend.app.analysis.trajectory import detect_lane_change_events
 from backend.app.analysis.types import SignalSeries, TrackSample
@@ -62,3 +68,20 @@ def test_repeater_blink_without_front_blink_stays_reviewable() -> None:
     assert len(events) == 1
     assert "turn_signal_inconclusive" in events[0].reason_labels
     assert events[0].turn_signal_score < 0.7
+
+
+def test_repeater_timestamp_past_clip_end_uses_last_frame(tmp_path: Path) -> None:
+    path = tmp_path / "repeater.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 90))
+    assert writer.isOpened()
+    dark = np.full((90, 160, 3), 12, dtype=np.uint8)
+    amber = np.full((90, 160, 3), (0, 180, 255), dtype=np.uint8)
+    for _ in range(4):
+        writer.write(dark)
+    writer.write(amber)
+    writer.release()
+
+    samples = _read_repeater_energies(path, [0.5])
+
+    assert len(samples) == 1
+    assert samples[0][1] > 0.0

@@ -209,11 +209,16 @@ def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[f
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open repeater video: {path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    last_index = max(0, frame_count - 1) if frame_count > 0 else None
     samples: list[tuple[float, float]] = []
     try:
         by_index: dict[int, list[float]] = defaultdict(list)
         for timestamp in timestamps:
-            by_index[max(0, int(round(timestamp * fps)))].append(timestamp)
+            frame_index = max(0, int(round(timestamp * fps)))
+            if last_index is not None:
+                frame_index = min(frame_index, last_index)
+            by_index[frame_index].append(timestamp)
         indices = sorted(by_index)
         if indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, indices[0])
