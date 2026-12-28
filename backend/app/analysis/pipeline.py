@@ -215,12 +215,11 @@ def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[f
     samples: list[tuple[float, float]] = []
     try:
         by_index: dict[int, list[float]] = defaultdict(list)
-        past_end: list[float] = []
         for timestamp in timestamps:
             frame_index = max(0, int(round(timestamp * fps)))
             if last_index is not None and frame_index > last_index:
-                # Do not reuse the last frame for timestamps after the clip ends.
-                past_end.append(timestamp)
+                # Omit timestamps after the clip ends. A zero sample here can
+                # become the nearest match and hide the last real repeater frame.
                 continue
             by_index[frame_index].append(timestamp)
         indices = sorted(by_index)
@@ -238,7 +237,6 @@ def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[f
                     next_index += 1
                 energy = repeater_amber_energy(frame) if frame is not None else 0.0
                 samples.extend((timestamp, energy) for timestamp in by_index[frame_index])
-        samples.extend((timestamp, 0.0) for timestamp in past_end)
     finally:
         cap.release()
     return samples

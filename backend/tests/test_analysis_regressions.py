@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from backend.app.analysis.pipeline import _read_repeater_energies
-from backend.app.analysis.signals import detect_turn_signal
+from backend.app.analysis.signals import detect_turn_signal, merge_aligned_repeater_energy
 from backend.app.analysis.trajectory import detect_lane_change_events
 from backend.app.analysis.types import SignalSeries, TrackSample
 
@@ -83,7 +83,13 @@ def test_repeater_timestamp_past_clip_end_does_not_reuse_last_frame(tmp_path: Pa
 
     on_last = _read_repeater_energies(path, [0.4])
     past_end = _read_repeater_energies(path, [0.8])
+    # 0.50s rounds to frame 5, past the 5-frame clip (indices 0-4).
+    mixed = _read_repeater_energies(path, [0.4, 0.50])
 
     assert len(on_last) == 1
     assert on_last[0][1] > 0.0
-    assert past_end == [(0.8, 0.0)]
+    assert past_end == []
+    assert mixed == [(0.4, on_last[0][1])]
+    series = SignalSeries(timestamps_s=[0.47], left_energy=[0.0], right_energy=[0.0])
+    merge_aligned_repeater_energy(series, mixed, side="left")
+    assert series.left_energy[0] > 0.0
