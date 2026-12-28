@@ -86,10 +86,6 @@ export interface EventItem {
   key_frame_url?: string | null;
   left_repeater_url?: string | null;
   right_repeater_url?: string | null;
-  report_url?: string | null;
-  zip_path?: string | null;
-  download_url?: string | null;
-  submission_message?: string | null;
 }
 
 export interface ExportResponse {
@@ -101,4 +97,9 @@ export interface ExportResponse {
   adapter?: string;
   submission_message?: string;
   report_url?: string | null;
+}
+
+export interface ReviewResponse extends EventItem {
+  export?: ExportResponse | null;
+  export_error?: string | null;
 }

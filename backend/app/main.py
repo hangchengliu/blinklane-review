@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import logging
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -25,6 +27,8 @@ from .volumes import scan_and_import, volume_snapshot
 
 INTERRUPTED_JOB_MESSAGE = "Interrupted before completion; marked failed on startup."
 
+logger = logging.getLogger(__name__)
+
 
 async def _volume_scan_loop(stop: asyncio.Event) -> None:
     while not stop.is_set():
@@ -33,7 +37,7 @@ async def _volume_scan_loop(stop: asyncio.Event) -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logger.exception("Volume scan pass failed")
         if stop.is_set():
             return
         try:
@@ -119,20 +123,36 @@ def import_folder_path(folder: Path) -> dict[str, Any]:
             "SELECT * FROM sessions WHERE folder_path = ?",
             (str(folder),),
         ).fetchone()
-        if existing is None and not clips:
-            raise HTTPException(status_code=400, detail="No Tesla Dashcam MP4 files found.")
         if existing is None:
+            if not clips:
+                raise HTTPException(status_code=400, detail="No Tesla Dashcam MP4 files found.")
             session_id = new_id()
-            conn.execute(
-                "INSERT INTO sessions (id, folder_path, created_at) VALUES (?, ?, ?)",
+            cursor = conn.execute(
+                """
+                INSERT INTO sessions (id, folder_path, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(folder_path) DO NOTHING
+                """,
                 (session_id, str(folder), now),
             )
-            _insert_segments(conn, session_id, clips, now)
-            reused = False
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE folder_path = ?",
+                (str(folder),),
+            ).fetchone()
+            session_id = str(row["id"])
+            if cursor.rowcount:
+                _insert_segments(conn, session_id, clips, now)
+                reused = False
+            else:
+                changed = _sync_segments(conn, session_id, clips, now)
+                reused = not changed
         else:
             session_id = str(existing["id"])
-            changed = _sync_segments(conn, session_id, clips, now)
-            reused = not changed
+            if clips:
+                changed = _sync_segments(conn, session_id, clips, now)
+                reused = not changed
+            else:
+                reused = True
 
         session = row_to_dict(
             conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -216,6 +236,12 @@ def _sync_segments(conn: Any, session_id: str, clips: list[TeslaClipInfo], now: 
         )
     for path, row in by_path.items():
         if path not in seen:
+            has_events = conn.execute(
+                "SELECT 1 FROM events WHERE segment_id = ? LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if has_events is not None:
+                continue
             changed = True
             conn.execute("DELETE FROM video_segments WHERE id = ?", (row["id"],))
     return changed
@@ -235,16 +261,22 @@ def analyze(payload: AnalyzeRequest, background_tasks: BackgroundTasks) -> dict[
         ).fetchone()
         if not session:
             raise HTTPException(status_code=404, detail="Session not found.")
-        conn.execute(
-            """
-            INSERT INTO analysis_jobs (
-              id, session_id, status, progress, message, model_name,
-              sample_rate_fps, created_at, updated_at
+        try:
+            conn.execute(
+                """
+                INSERT INTO analysis_jobs (
+                  id, session_id, status, progress, message, model_name,
+                  sample_rate_fps, created_at, updated_at
+                )
+                VALUES (?, ?, 'queued', 0, 'Queued', ?, ?, ?, ?)
+                """,
+                (job_id, payload.session_id, model_name, sample_rate, now, now),
             )
-            VALUES (?, ?, 'queued', 0, 'Queued', ?, ?, ?, ?)
-            """,
-            (job_id, payload.session_id, model_name, sample_rate, now, now),
-        )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="An analysis job is already queued or running for this session.",
+            ) from exc
     background_tasks.add_task(run_analysis_job, job_id)
     return get_job(job_id)
 
@@ -312,9 +344,13 @@ def update_review(event_id: str, payload: ReviewRequest) -> dict[str, Any]:
         updated = row_to_dict(
             conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
         )
-        response = with_media_urls(updated or {})
-        if payload.review_status == "confirmed" and updated:
-            response.update(_export_confirmed_event(conn, updated, now))
+    response = with_media_urls(updated or {})
+    if payload.review_status == "confirmed" and updated:
+        try:
+            response["export"] = _export_confirmed_event(updated, now)
+        except Exception as exc:
+            logger.exception("Export failed for event %s", event_id)
+            response["export_error"] = getattr(exc, "detail", None) or str(exc)
     return response
 
 
@@ -329,8 +365,7 @@ def export_event(event_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Event not found.")
         if event["review_status"] != "confirmed":
             raise HTTPException(status_code=400, detail="Only confirmed events can be exported.")
-        exported = _export_confirmed_event(conn, event, now)
-    return exported
+    return _export_confirmed_event(event, now)
 
 
 @app.get("/api/exports/{export_id}/download")
@@ -354,7 +389,28 @@ def media_source(path: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Media not found.")
     if target.suffix.lower() != ".mp4":
         raise HTTPException(status_code=403, detail="Invalid media type.")
+    if not _is_registered_media(target):
+        raise HTTPException(status_code=403, detail="Media path is not registered.")
     return FileResponse(target)
+
+
+def _is_registered_media(target: Path) -> bool:
+    resolved = str(target.resolve())
+    try:
+        with connect() as conn:
+            for row in conn.execute("SELECT path FROM video_segments"):
+                if str(Path(str(row["path"])).expanduser().resolve()) == resolved:
+                    return True
+            for row in conn.execute(
+                "SELECT raw_clip_path, annotated_clip_path FROM events"
+            ):
+                for key in ("raw_clip_path", "annotated_clip_path"):
+                    value = row[key]
+                    if value and str(Path(str(value)).expanduser().resolve()) == resolved:
+                        return True
+    except sqlite3.OperationalError:
+        return False
+    return False
 
 
 @app.get("/api/media/{path:path}")
@@ -402,6 +458,16 @@ def run_analysis_job(job_id: str) -> None:
         return
 
     warnings: list[str] = []
+    available: list[dict[str, Any]] = []
+    for segment in segments:
+        if Path(str(segment["path"])).is_file():
+            available.append(segment)
+        else:
+            warnings.append(f"Skipped missing source {Path(str(segment['path'])).name}")
+    if not available:
+        fail_job(job_id, "No readable front camera segments found.")
+        return
+    segments = available
     try:
         for index, segment in enumerate(segments):
             base_progress = index / len(segments)
@@ -479,7 +545,10 @@ def replace_segment_events(
     now = datetime.now(UTC).isoformat()
     with connect() as conn:
         conn.execute(
-            "DELETE FROM events WHERE session_id = ? AND segment_id = ?",
+            """
+            DELETE FROM events
+            WHERE session_id = ? AND segment_id = ? AND review_status = 'pending'
+            """,
             (session_id, segment["id"]),
         )
         for candidate in candidates:
@@ -623,15 +692,17 @@ def with_media_urls(event: dict[str, Any]) -> dict[str, Any]:
     return event
 
 
-def _export_confirmed_event(conn: Any, event: dict[str, Any], now: str) -> dict[str, Any]:
-    segment = row_to_dict(
-        conn.execute(
-            "SELECT * FROM video_segments WHERE id = ?",
-            (event["segment_id"],),
-        ).fetchone()
-    )
-    if not segment:
-        raise HTTPException(status_code=404, detail="Segment not found.")
+def _export_confirmed_event(event: dict[str, Any], now: str) -> dict[str, Any]:
+    with connect() as conn:
+        segment = row_to_dict(
+            conn.execute(
+                "SELECT * FROM video_segments WHERE id = ?",
+                (event["segment_id"],),
+            ).fetchone()
+        )
+        if not segment:
+            raise HTTPException(status_code=404, detail="Segment not found.")
+
     package_dir, zip_path = export_evidence_package(event, segment)
     fields = evidence_fields(event, segment)
     evidence = Evidence(
@@ -648,11 +719,16 @@ def _export_confirmed_event(conn: Any, event: dict[str, Any], now: str) -> dict[
     submission = get_upload_adapter().submit(evidence)
     if not submission.ok:
         raise HTTPException(status_code=400, detail=submission.message)
+
     export_id = new_id()
-    conn.execute(
-        "INSERT INTO exports (id, event_id, path, zip_path, created_at) VALUES (?, ?, ?, ?, ?)",
-        (export_id, event["id"], str(package_dir), str(zip_path), now),
-    )
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO exports (id, event_id, path, zip_path, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (export_id, event["id"], str(package_dir), str(zip_path), now),
+        )
     payload: dict[str, Any] = {
         "id": export_id,
         "event_id": event["id"],
@@ -661,10 +737,8 @@ def _export_confirmed_event(conn: Any, event: dict[str, Any], now: str) -> dict[
         "download_url": f"/api/exports/{export_id}/download",
         "adapter": submission.adapter,
         "submission_message": submission.message,
+        "report_url": get_settings().report_url or None,
     }
-    report_url = get_settings().report_url
-    if report_url:
-        payload["report_url"] = report_url
     return payload
 
 

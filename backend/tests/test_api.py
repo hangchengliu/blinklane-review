@@ -96,8 +96,11 @@ def test_review_and_export_confirmed_event(monkeypatch, tmp_path: Path) -> None:
     exported = client.post(f"/api/events/{event_id}/export")
 
     assert review.status_code == 200
+    assert review.json()["id"] == event_id
     assert review.json()["review_status"] == "confirmed"
     assert review.json()["plate"] == "FIXTURE1"
+    assert review.json()["export"]["event_id"] == event_id
+    assert review.json()["export"]["id"] != event_id
     assert exported.status_code == 200
     assert exported.json()["download_url"].startswith("/api/exports/")
 

@@ -4,23 +4,28 @@ import type {
   Health,
   ImportResponse,
   Job,
+  ReviewResponse,
   ReviewStatus,
   VolumeScan
 } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers || {})
-    },
-    ...init
+    }
   });
   if (!response.ok) {
     let detail = response.statusText;
     try {
       const body = await response.json();
-      detail = body.detail || detail;
+      if (typeof body?.detail === "string") {
+        detail = body.detail;
+      } else if (body?.detail != null) {
+        detail = JSON.stringify(body.detail);
+      }
     } catch {
       // Keep status text.
     }
@@ -44,9 +49,11 @@ export const api = {
     }),
   job: (jobId: string) => request<Job>(`/api/jobs/${jobId}`),
   events: (sessionId?: string) =>
-    request<EventItem[]>(sessionId ? `/api/events?session_id=${sessionId}` : "/api/events"),
+    request<EventItem[]>(
+      sessionId ? `/api/events?${new URLSearchParams({ session_id: sessionId })}` : "/api/events"
+    ),
   review: (eventId: string, reviewStatus: ReviewStatus, location: string, note: string, plate: string) =>
-    request<EventItem>(`/api/events/${eventId}/review`, {
+    request<ReviewResponse>(`/api/events/${eventId}/review`, {
       method: "PATCH",
       body: JSON.stringify({ review_status: reviewStatus, location, note, plate })
     }),
