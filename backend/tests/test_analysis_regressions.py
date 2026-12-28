@@ -70,7 +70,7 @@ def test_repeater_blink_without_front_blink_stays_reviewable() -> None:
     assert events[0].turn_signal_score < 0.7
 
 
-def test_repeater_timestamp_past_clip_end_uses_last_frame(tmp_path: Path) -> None:
+def test_repeater_timestamp_past_clip_end_does_not_reuse_last_frame(tmp_path: Path) -> None:
     path = tmp_path / "repeater.mp4"
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 90))
     assert writer.isOpened()
@@ -81,7 +81,9 @@ def test_repeater_timestamp_past_clip_end_uses_last_frame(tmp_path: Path) -> Non
     writer.write(amber)
     writer.release()
 
-    samples = _read_repeater_energies(path, [0.5])
+    on_last = _read_repeater_energies(path, [0.4])
+    past_end = _read_repeater_energies(path, [0.8])
 
-    assert len(samples) == 1
-    assert samples[0][1] > 0.0
+    assert len(on_last) == 1
+    assert on_last[0][1] > 0.0
+    assert past_end == [(0.8, 0.0)]
