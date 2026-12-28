@@ -213,7 +213,7 @@ def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[f
     try:
         by_index: dict[int, list[float]] = defaultdict(list)
         for timestamp in timestamps:
-            by_index[max(0, int(timestamp * fps))].append(timestamp)
+            by_index[max(0, int(round(timestamp * fps)))].append(timestamp)
         indices = sorted(by_index)
         if indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, indices[0])

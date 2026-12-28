@@ -140,10 +140,13 @@ def test_reanalyze_keeps_confirmed_review(monkeypatch, tmp_path: Path) -> None:
     client.post("/api/analyze", json={"session_id": session_id})
     events = client.get("/api/events", params={"session_id": session_id}).json()
     confirmed = [item for item in events if item["id"] == event["id"]]
+    pending = [item for item in events if item["review_status"] == "pending"]
     assert len(confirmed) == 1
     assert confirmed[0]["review_status"] == "confirmed"
     assert confirmed[0]["location"] == "保留路段"
     assert confirmed[0]["plate"] == "KEEP1"
+    assert len(pending) == 1
+    assert pending[0]["id"] != event["id"]
 
 
 def test_second_analyze_returns_409_while_job_active(monkeypatch, tmp_path: Path) -> None:

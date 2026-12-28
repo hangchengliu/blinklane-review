@@ -13,6 +13,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +139,7 @@ def init_db(db_path: Path | None = None) -> None:
 def _migrate(conn: sqlite3.Connection) -> None:
     _add_column(conn, "events", "plate", "TEXT NOT NULL DEFAULT ''")
     _add_column(conn, "event_reviews", "plate", "TEXT NOT NULL DEFAULT ''")
+    _collapse_duplicate_active_jobs(conn)
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_jobs_one_active_per_session
@@ -145,6 +147,43 @@ def _migrate(conn: sqlite3.Connection) -> None:
         WHERE status IN ('queued', 'running')
         """
     )
+
+
+def _collapse_duplicate_active_jobs(conn: sqlite3.Connection) -> None:
+    """Keep one queued/running job per session so the unique index can be created."""
+
+    duplicates = conn.execute(
+        """
+        SELECT session_id FROM analysis_jobs
+        WHERE status IN ('queued', 'running')
+        GROUP BY session_id
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    if not duplicates:
+        return
+    now = datetime.now(UTC).isoformat()
+    for row in duplicates:
+        jobs = conn.execute(
+            """
+            SELECT id FROM analysis_jobs
+            WHERE session_id = ? AND status IN ('queued', 'running')
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (row["session_id"],),
+        ).fetchall()
+        for extra in jobs[1:]:
+            conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'failed',
+                    message = 'Superseded duplicate active job during migration.',
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, extra["id"]),
+            )
 
 
 def _add_column(conn: sqlite3.Connection, table: str, column: str, declaration: str) -> None:

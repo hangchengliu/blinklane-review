@@ -18,15 +18,10 @@ PACKAGE_FILES = (
 )
 
 
-def export_evidence_package(
-    event: dict[str, Any],
-    segment: dict[str, Any],
-    package_dir: Path | None = None,
-) -> tuple[Path, Path]:
+def export_evidence_package(event: dict[str, Any], segment: dict[str, Any]) -> tuple[Path, Path]:
     settings = get_settings()
-    if package_dir is None:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        package_dir = settings.data_dir / "exports" / f"event_{event['id']}_{stamp}"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    package_dir = settings.data_dir / "exports" / f"event_{event['id']}_{stamp}"
     package_dir.mkdir(parents=True, exist_ok=True)
 
     copy_if_exists(event.get("raw_clip_path"), package_dir / "raw_clip.mp4")
@@ -74,11 +69,13 @@ def export_evidence_package(
     (package_dir / "report.txt").write_text(build_report(metadata), encoding="utf-8")
 
     zip_path = package_dir.with_suffix(".zip")
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    tmp_zip = zip_path.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for filename in PACKAGE_FILES:
             file_path = package_dir / filename
             if file_path.exists():
                 archive.write(file_path, arcname=filename)
+    tmp_zip.replace(zip_path)
     return package_dir, zip_path
 
 

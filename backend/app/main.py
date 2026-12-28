@@ -544,13 +544,6 @@ def replace_segment_events(
 
     now = datetime.now(UTC).isoformat()
     with connect() as conn:
-        kept = conn.execute(
-            """
-            SELECT track_id, start_s, end_s FROM events
-            WHERE session_id = ? AND segment_id = ? AND review_status != 'pending'
-            """,
-            (session_id, segment["id"]),
-        ).fetchall()
         conn.execute(
             """
             DELETE FROM events
@@ -559,8 +552,6 @@ def replace_segment_events(
             (session_id, segment["id"]),
         )
         for candidate in candidates:
-            if _overlaps_kept_review(candidate, kept):
-                continue
             labels = list(candidate.reason_labels)
             raw_clip_path = _extract_path_label(labels, "raw_clip=")
             annotated_clip_path = _extract_path_label(labels, "annotated_clip=")
@@ -701,15 +692,6 @@ def with_media_urls(event: dict[str, Any]) -> dict[str, Any]:
     return event
 
 
-def _overlaps_kept_review(candidate: Any, kept: list[Any]) -> bool:
-    for row in kept:
-        if int(row["track_id"]) != int(candidate.track_id):
-            continue
-        if candidate.start_s <= float(row["end_s"]) and candidate.end_s >= float(row["start_s"]):
-            return True
-    return False
-
-
 def _export_confirmed_event(event: dict[str, Any], now: str) -> dict[str, Any]:
     with connect() as conn:
         segment = row_to_dict(
@@ -720,22 +702,8 @@ def _export_confirmed_event(event: dict[str, Any], now: str) -> dict[str, Any]:
         )
         if not segment:
             raise HTTPException(status_code=404, detail="Segment not found.")
-        latest = conn.execute(
-            """
-            SELECT id, path FROM exports
-            WHERE event_id = ?
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 1
-            """,
-            (event["id"],),
-        ).fetchone()
 
-    reuse_dir: Path | None = None
-    if latest is not None:
-        previous = Path(str(latest["path"]))
-        if previous.is_dir():
-            reuse_dir = previous
-    package_dir, zip_path = export_evidence_package(event, segment, package_dir=reuse_dir)
+    package_dir, zip_path = export_evidence_package(event, segment)
     fields = evidence_fields(event, segment)
     evidence = Evidence(
         event_id=str(event["id"]),
@@ -752,22 +720,15 @@ def _export_confirmed_event(event: dict[str, Any], now: str) -> dict[str, Any]:
     if not submission.ok:
         raise HTTPException(status_code=400, detail=submission.message)
 
+    export_id = new_id()
     with connect() as conn:
-        if latest is not None and str(package_dir) == str(latest["path"]):
-            export_id = str(latest["id"])
-            conn.execute(
-                "UPDATE exports SET zip_path = ?, created_at = ? WHERE id = ?",
-                (str(zip_path), now, export_id),
-            )
-        else:
-            export_id = new_id()
-            conn.execute(
-                """
-                INSERT INTO exports (id, event_id, path, zip_path, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (export_id, event["id"], str(package_dir), str(zip_path), now),
-            )
+        conn.execute(
+            """
+            INSERT INTO exports (id, event_id, path, zip_path, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (export_id, event["id"], str(package_dir), str(zip_path), now),
+        )
     payload: dict[str, Any] = {
         "id": export_id,
         "event_id": event["id"],
