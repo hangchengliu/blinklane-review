@@ -9,6 +9,7 @@ from .types import EventCandidate, SignalSeries, TrackSample
 LATERAL_SHIFT_THRESHOLD = 0.12
 LANE_CROSS_BONUS = 0.15
 MIN_DURATION_S = 1.0
+MIN_TRACK_SAMPLES = 6
 
 
 def detect_lane_change_events(
@@ -27,23 +28,24 @@ def detect_lane_change_events(
     signal_series_by_track = signal_series_by_track or {}
     for track_id, track_samples in by_track.items():
         track_samples = sorted(track_samples, key=lambda item: item.timestamp_s)
-        if len(track_samples) < 6:
+        if len(track_samples) < MIN_TRACK_SAMPLES:
             continue
 
         duration = track_samples[-1].timestamp_s - track_samples[0].timestamp_s
         if duration < min_duration_s:
             continue
 
-        positions, lane_hits = _lateral_positions(track_samples, lane_center_by_timestamp)
-        group = max(2, len(track_samples) // 5)
+        pos_samples, positions, used_geometry = _lateral_positions(
+            track_samples, lane_center_by_timestamp, min_duration_s
+        )
+        group = max(2, len(positions) // 5)
         first_pos = median(positions[:group])
         last_pos = median(positions[-group:])
         shift_norm = abs(last_pos - first_pos)
-        used_geometry = lane_hits >= len(track_samples) * 0.5
 
         lower_half_ratio = sum(
-            1 for sample in track_samples if sample.bottom_center[1] > sample.frame_height * 0.45
-        ) / len(track_samples)
+            1 for sample in pos_samples if sample.bottom_center[1] > sample.frame_height * 0.45
+        ) / len(pos_samples)
         if shift_norm < lateral_shift_threshold or lower_half_ratio < 0.55:
             continue
 
@@ -55,11 +57,17 @@ def detect_lane_change_events(
         end_s = track_samples[-1].timestamp_s + 1.5
         key_s = track_samples[len(track_samples) // 2].timestamp_s
 
-        turn_signal_score, signal_label = detect_turn_signal(
-            signal_series_by_track.get(track_id, SignalSeries()),
-            max(0.0, key_s - 2.5),
-            key_s + 2.5,
-        )
+        window_start = min(max(0.0, key_s - 2.5), start_s)
+        window_end = max(key_s + 2.5, end_s)
+        series = signal_series_by_track.get(track_id, SignalSeries())
+        turn_signal_score, signal_label = detect_turn_signal(series, window_start, window_end)
+        if signal_label == "turn_signal_observed" and not _front_camera_corroborates(
+            series, window_start, window_end
+        ):
+            # A repeater-only blink can come from another vehicle. Keep the event
+            # for a person to review, and do not leave a high "observed" score.
+            signal_label = "turn_signal_inconclusive"
+            turn_signal_score = min(turn_signal_score, 0.35)
         suspicious_signal = 1.0 - turn_signal_score
         confidence = round(max(0.0, min(1.0, lane_change_score * suspicious_signal)), 3)
         if signal_label == "turn_signal_inconclusive":
@@ -99,22 +107,48 @@ def detect_lane_change_events(
 def _lateral_positions(
     track_samples: list[TrackSample],
     lane_center_by_timestamp: dict[float, float] | None,
-) -> tuple[list[float], int]:
-    """Normalized lateral position. Lane centers subtract ego-motion from the shift."""
+    min_duration_s: float,
+) -> tuple[list[TrackSample], list[float], bool]:
+    """Normalized lateral positions in one reference frame per track.
 
-    positions: list[float] = []
-    lane_hits = 0
-    for sample in track_samples:
-        frame_width = max(1, sample.frame_width)
-        center = None if lane_center_by_timestamp is None else lane_center_by_timestamp.get(
-            sample.timestamp_s
+    Lane-relative positions sit near 0 while absolute positions sit near 0.3-0.7.
+    Mixing both in one series invents phantom shifts when lane detection flickers.
+    """
+
+    hits: list[tuple[TrackSample, float]] = []
+    if lane_center_by_timestamp is not None:
+        for sample in track_samples:
+            center = lane_center_by_timestamp.get(sample.timestamp_s)
+            if center is not None:
+                hits.append((sample, center))
+    enough_hits = (
+        len(hits) >= MIN_TRACK_SAMPLES
+        and hits[-1][0].timestamp_s - hits[0][0].timestamp_s >= min_duration_s
+    )
+    if enough_hits:
+        samples = [sample for sample, _center in hits]
+        positions = [
+            (sample.bottom_center[0] - center) / max(1, sample.frame_width)
+            for sample, center in hits
+        ]
+        return samples, positions, True
+    positions = [sample.bottom_center[0] / max(1, sample.frame_width) for sample in track_samples]
+    return track_samples, positions, False
+
+
+def _front_camera_corroborates(series: SignalSeries, start_s: float, end_s: float) -> bool:
+    """True when the front camera itself saw a blink pattern in the window."""
+
+    if series.front_energy:
+        front = SignalSeries(
+            timestamps_s=list(series.timestamps_s),
+            left_energy=list(series.front_energy),
+            right_energy=[0.0] * len(series.timestamps_s),
         )
-        if center is None:
-            positions.append(sample.bottom_center[0] / frame_width)
-            continue
-        lane_hits += 1
-        positions.append((sample.bottom_center[0] - center) / frame_width)
-    return positions, lane_hits
+    else:
+        front = series
+    _score, label = detect_turn_signal(front, start_s, end_s)
+    return label == "turn_signal_observed"
 
 
 def merge_overlapping_events(events: list[EventCandidate]) -> list[EventCandidate]:

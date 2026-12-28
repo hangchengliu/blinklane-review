@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
+import math
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,6 +20,8 @@ from .types import EventCandidate, SignalSeries, TrackSample
 
 VEHICLE_CLASS_IDS = [2, 3, 5, 7]
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class SegmentAnalysis:
@@ -30,8 +34,9 @@ def yolo_available() -> bool:
 
 
 def build_model(model_name: str):
-    from ultralytics import YOLO
+    from ultralytics import YOLO, settings
 
+    settings.update({"sync": False})
     return YOLO(model_name)
 
 
@@ -69,7 +74,10 @@ def analyze_segment(
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+    if fps <= 0:
+        logger.warning("Video %s reports no FPS; assuming 30", video_path)
+        fps = 30
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     frame_step = max(1, int(round(fps / sample_rate_fps)))
     model = build_model(model_name)
@@ -108,6 +116,8 @@ def analyze_segment(
             class_ids = result.boxes.cls.int().cpu().tolist()
             names = result.names
             for bbox, track_id, class_id in zip(boxes, track_ids, class_ids, strict=False):
+                if not all(math.isfinite(float(value)) for value in bbox):
+                    continue
                 class_name = str(names.get(class_id, class_id))
                 sample = TrackSample(
                     track_id=int(track_id),
@@ -154,7 +164,7 @@ def _merge_repeater_signals(
     warnings: list[str] = []
     if not signal_series_by_track or not repeater_paths:
         return warnings
-    timestamps = next(iter(signal_series_by_track.values())).timestamps_s
+    timestamps = _union_timestamps(signal_series_by_track)
     merged: dict[str, list[tuple[float, float]]] = {}
     for camera, side in (("left_repeater", "left"), ("right_repeater", "right")):
         path = repeater_paths.get(camera)
@@ -165,9 +175,33 @@ def _merge_repeater_signals(
         except Exception as exc:
             warnings.append(f"{camera} failed: {exc}")
     for series in signal_series_by_track.values():
+        series.front_energy = [
+            max(left, right)
+            for left, right in zip(series.left_energy, series.right_energy, strict=False)
+        ]
         for side, samples in merged.items():
             merge_aligned_repeater_energy(series, samples, side=side)
     return warnings
+
+
+def _union_timestamps(signal_series_by_track: dict[int, SignalSeries]) -> list[float]:
+    all_timestamps = sorted(
+        timestamp for series in signal_series_by_track.values() for timestamp in series.timestamps_s
+    )
+    if not all_timestamps:
+        return []
+    periods = [
+        later - earlier
+        for series in signal_series_by_track.values()
+        for earlier, later in zip(series.timestamps_s, series.timestamps_s[1:], strict=False)
+        if later > earlier
+    ]
+    epsilon = min(periods) / 2 if periods else 0.05
+    union = [all_timestamps[0]]
+    for timestamp in all_timestamps[1:]:
+        if timestamp - union[-1] > epsilon:
+            union.append(timestamp)
+    return union
 
 
 def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[float, float]]:
@@ -177,12 +211,24 @@ def _read_repeater_energies(path: Path, timestamps: list[float]) -> list[tuple[f
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     samples: list[tuple[float, float]] = []
     try:
+        by_index: dict[int, list[float]] = defaultdict(list)
         for timestamp in timestamps:
-            frame_index = max(0, int(round(timestamp * fps)))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-            ok, frame = cap.read()
-            energy = repeater_amber_energy(frame) if ok and frame is not None else 0.0
-            samples.append((timestamp, energy))
+            by_index[max(0, int(timestamp * fps))].append(timestamp)
+        indices = sorted(by_index)
+        if indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, indices[0])
+            next_index = indices[0]
+            for frame_index in indices:
+                while next_index < frame_index and cap.grab():
+                    next_index += 1
+                frame = None
+                if next_index == frame_index and cap.grab():
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        frame = None
+                    next_index += 1
+                energy = repeater_amber_energy(frame) if frame is not None else 0.0
+                samples.extend((timestamp, energy) for timestamp in by_index[frame_index])
     finally:
         cap.release()
     return samples

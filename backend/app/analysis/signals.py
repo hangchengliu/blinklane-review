@@ -123,7 +123,14 @@ def detect_turn_signal(series: SignalSeries, start_s: float, end_s: float) -> tu
         score = min(1.0, 0.45 + dynamic_range + peak_count * 0.08)
         return score, "turn_signal_observed"
 
-    if float(np.max(arr)) < 0.12 or dynamic_range < 0.08:
+    if float(np.max(arr)) < 0.12:
+        return 0.0, "turn_signal_not_observed"
+
+    if dynamic_range < 0.08:
+        # A flat bright series is a steady lamp or glare, not a blink. Scoring it
+        # as "not observed" would maximize false suspicion, so keep it inconclusive.
+        if float(np.mean(arr)) >= 0.5:
+            return 0.5, "turn_signal_inconclusive"
         return 0.0, "turn_signal_not_observed"
 
     return 0.35, "turn_signal_inconclusive"

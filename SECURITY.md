@@ -4,6 +4,12 @@
 
 BlinkLane is currently a public preview. Security fixes target the latest commit on `main`.
 
+## Threat Model
+
+- The API is unauthenticated and binds to loopback by convention. Do not run it with `--host 0.0.0.0`.
+- `/api/media/source` serves only MP4 paths registered in the local database. `/api/media/{path}` stays inside the data directory.
+- Analyze requests accept only plain `*.pt` weight filenames.
+
 ## Reporting a Vulnerability
 
 Please do not open public issues for vulnerabilities that expose private video, local paths, or personal data.

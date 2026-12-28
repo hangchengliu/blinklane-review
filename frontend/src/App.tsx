@@ -17,6 +17,13 @@ const statusText: Record<ReviewStatus, string> = {
   dismissed: "排除"
 };
 
+const jobStatusText: Record<Job["status"], string> = {
+  queued: "排队中",
+  running: "分析中",
+  completed: "已完成",
+  failed: "失败"
+};
+
 export function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [folderPath, setFolderPath] = useState("");
@@ -26,9 +33,12 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [exportResult, setExportResult] = useState<ExportResponse | null>(null);
+  const [exportResult, setExportResult] = useState<{ eventId: string; result: ExportResponse } | null>(
+    null
+  );
+  const [exportWarning, setExportWarning] = useState<{ eventId: string; message: string } | null>(null);
   const [volumes, setVolumes] = useState<VolumeScan>({ scanning: false, volumes: [] });
-  const loadedVolume = useRef<string | null>(null);
+  const attemptedVolumes = useRef<Set<string>>(new Set());
 
   const selected = useMemo(
     () => events.find((event) => event.id === selectedId) || events[0] || null,
@@ -58,32 +68,40 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!job || (job.status !== "queued" && job.status !== "running")) return;
+    const jobId = job?.id;
+    const jobStatus = job?.status;
+    if (!jobId || (jobStatus !== "queued" && jobStatus !== "running")) return;
+    let stop = false;
     const timer = window.setInterval(async () => {
       try {
-        const fresh = await api.job(job.id);
+        const fresh = await api.job(jobId);
+        if (stop) return;
         setJob(fresh);
         if (fresh.status === "completed") {
           await refreshEvents(fresh.session_id);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "任务状态获取失败");
+        if (!stop) setError(err instanceof Error ? err.message : "任务状态获取失败");
       }
     }, 1200);
-    return () => window.clearInterval(timer);
-  }, [job]);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [job?.id, job?.status]);
 
   async function refreshEvents(sessionId = importResult?.session.id) {
     if (!sessionId) return;
     const items = await api.events(sessionId);
     setEvents(items);
-    if (items.length && !selectedId) setSelectedId(items[0].id);
+    if (items.length) {
+      setSelectedId((current) => current ?? items[0].id);
+    }
   }
 
   async function loadFolder(folder: string) {
     setError("");
     setBusy(true);
-    setJob(null);
     try {
       const result = await api.importFolder(folder);
       setFolderPath(folder);
@@ -91,6 +109,10 @@ export function App() {
       setEvents([]);
       setSelectedId(null);
       setExportResult(null);
+      setExportWarning(null);
+      if (job && job.session_id !== result.session.id) {
+        setJob(null);
+      }
       await refreshEvents(result.session.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "导入失败");
@@ -104,8 +126,8 @@ export function App() {
     const imported = volumes.volumes.filter((item) => item.status === "imported");
     if (imported.length !== 1) return;
     const folder = imported[0].folder_path;
-    if (loadedVolume.current === folder) return;
-    loadedVolume.current = folder;
+    if (attemptedVolumes.current.has(folder)) return;
+    attemptedVolumes.current.add(folder);
     void loadFolder(folder);
   }, [volumes, importResult, busy]);
 
@@ -132,25 +154,18 @@ export function App() {
   async function handleReview(status: ReviewStatus, location: string, note: string, plate: string) {
     if (!selected) return;
     setError("");
+    setExportWarning(null);
     try {
       const updated = await api.review(selected.id, status, location, note, plate);
       setEvents((items) => items.map((item) => (item.id === updated.id ? updated : item)));
       setSelectedId(updated.id);
-      if (status === "confirmed" && updated.zip_path && updated.download_url) {
-        setExportResult({
-          id: updated.id,
-          event_id: updated.id,
-          path: "",
-          zip_path: updated.zip_path,
-          download_url: updated.download_url,
-          submission_message: updated.submission_message || undefined,
-          report_url: updated.report_url || undefined
-        });
-        if (updated.report_url) {
-          window.open(updated.report_url, "_blank", "noopener,noreferrer");
-        }
+      if (updated.export) {
+        setExportResult({ eventId: updated.id, result: updated.export });
       } else {
         setExportResult(null);
+      }
+      if (updated.export_error) {
+        setExportWarning({ eventId: updated.id, message: updated.export_error });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存复核失败");
@@ -160,12 +175,20 @@ export function App() {
   async function handleExport() {
     if (!selected) return;
     setError("");
+    setExportWarning(null);
     try {
       const exported = await api.exportEvent(selected.id);
-      setExportResult(exported);
+      setExportResult({ eventId: selected.id, result: exported });
     } catch (err) {
       setError(err instanceof Error ? err.message : "导出失败");
     }
+  }
+
+  function handleSelect(id: string) {
+    if (id === selectedId) return;
+    setSelectedId(id);
+    setExportResult(null);
+    setExportWarning(null);
   }
 
   return (
@@ -179,14 +202,21 @@ export function App() {
       </header>
 
       {error && (
-        <div className="alert error">
+        <div className="alert error" role="alert">
           <AlertCircle size={18} />
           <span>{error}</span>
         </div>
       )}
 
+      {exportWarning && exportWarning.eventId === selected?.id && (
+        <div className="alert warning" role="alert">
+          <AlertCircle size={18} />
+          <span>复核已保存，但证据包导出失败：{exportWarning.message}</span>
+        </div>
+      )}
+
       {health?.messages.map((message) => (
-        <div className="alert warning" key={message}>
+        <div className="alert warning" role="alert" key={message}>
           <AlertCircle size={18} />
           <span>{message}</span>
         </div>
@@ -230,11 +260,14 @@ export function App() {
           <FileVideo size={18} />
           导入
         </button>
-        <button onClick={handleAnalyze} disabled={busy || !importResult || job?.status === "running"}>
+        <button
+          onClick={handleAnalyze}
+          disabled={busy || !importResult || job?.status === "running" || job?.status === "queued"}
+        >
           <Play size={18} />
           开始分析
         </button>
-        <button onClick={() => refreshEvents()} disabled={!importResult}>
+        <button onClick={() => void refreshEvents()} disabled={!importResult}>
           <RefreshCw size={18} />
           刷新事件
         </button>
@@ -250,17 +283,23 @@ export function App() {
       {job && (
         <section className="job">
           <div className="jobHeader">
-            <strong>{job.status}</strong>
+            <strong>{jobStatusText[job.status]}</strong>
             <span>{job.message}</span>
           </div>
-          <div className="progress">
+          <div
+            className="progress"
+            role="progressbar"
+            aria-valuenow={Math.round(job.progress * 100)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
             <div style={{ width: `${Math.round(job.progress * 100)}%` }} />
           </div>
         </section>
       )}
 
       <section className="workspace">
-        <EventList events={events} selectedId={selected?.id || null} onSelect={setSelectedId} />
+        <EventList events={events} selectedId={selected?.id || null} onSelect={handleSelect} />
         <ReviewPanel
           event={selected}
           onReview={handleReview}
@@ -317,6 +356,7 @@ function EventList({
           className={event.id === selectedId ? "eventRow active" : "eventRow"}
           key={event.id}
           onClick={() => onSelect(event.id)}
+          aria-current={event.id === selectedId ? "true" : undefined}
         >
           <div>
             <strong>{event.vehicle_type}</strong>
@@ -332,6 +372,15 @@ function EventList({
   );
 }
 
+function signalConclusion(event: EventItem): string {
+  if (event.reason_labels.includes("turn_signal_observed")) return "已观察到转向灯";
+  if (event.reason_labels.includes("turn_signal_inconclusive")) return "转向灯不确定";
+  if (event.reason_labels.includes("turn_signal_not_observed")) return "未观察到稳定转向灯";
+  if (event.turn_signal_score < 0.25) return "未观察到稳定转向灯";
+  if (event.turn_signal_score >= 0.7) return "已观察到转向灯";
+  return "转向灯不确定";
+}
+
 function ReviewPanel({
   event,
   onReview,
@@ -341,7 +390,7 @@ function ReviewPanel({
   event: EventItem | null;
   onReview: (status: ReviewStatus, location: string, note: string, plate: string) => void;
   onExport: () => void;
-  exportResult: ExportResponse | null;
+  exportResult: { eventId: string; result: ExportResponse } | null;
 }) {
   const [location, setLocation] = useState("");
   const [note, setNote] = useState("");
@@ -356,13 +405,6 @@ function ReviewPanel({
   if (!event) {
     return <section className="reviewPanel empty">选择一个疑似事件后复核。</section>;
   }
-
-  const signalLabel =
-    event.turn_signal_score < 0.25
-      ? "未观察到稳定转向灯"
-      : event.turn_signal_score >= 0.7
-        ? "已观察到转向灯"
-        : "转向灯不确定";
 
   return (
     <section className="reviewPanel">
@@ -416,7 +458,7 @@ function ReviewPanel({
         <Metric label="变道分" value={event.lane_change_score.toFixed(2)} />
         <Metric label="灯光分" value={event.turn_signal_score.toFixed(2)} />
         <Metric label="综合置信" value={event.confidence.toFixed(2)} />
-        <Metric label="灯光结论" value={signalLabel} wide />
+        <Metric label="灯光结论" value={signalConclusion(event)} wide />
       </div>
 
       <div className="tags">
@@ -456,16 +498,20 @@ function ReviewPanel({
         </button>
       </div>
 
-      {exportResult && (
+      {exportResult && exportResult.eventId === event.id && (
         <div className="handoff">
-          <a className="download" href={exportResult.download_url}>
-            下载 {exportResult.zip_path.split("/").pop()}
-            {exportResult.submission_message ? ` · ${exportResult.submission_message}` : ""}
+          <a className="download" href={exportResult.result.download_url}>
+            下载 {exportResult.result.zip_path.split("/").pop()}
+            {exportResult.result.submission_message ? ` · ${exportResult.result.submission_message}` : ""}
           </a>
-          <p className="handoffPath">本机证据包：{exportResult.zip_path}</p>
-          {exportResult.report_url ? (
+          <p className="handoffPath">本机证据包：{exportResult.result.zip_path}</p>
+          {exportResult.result.report_url ? (
             <p className="handoffHint">
-              已在浏览器打开举报入口。请在该网站自己的页面上传证据包并完成验证码与登录。
+              举报入口：
+              <a href={exportResult.result.report_url} target="_blank" rel="noopener noreferrer">
+                {exportResult.result.report_url}
+              </a>
+              。请在该网站自己的页面上传证据包并完成验证码与登录。
             </p>
           ) : null}
         </div>
@@ -481,7 +527,7 @@ function EventWindowVideo({ src, startS, endS }: { src: string; startS: number; 
     const video = ref.current;
     if (!video) return;
     const seekStart = () => {
-      if (video.currentTime < startS - 0.05) {
+      if (video.currentTime >= endS || video.currentTime < startS - 0.05) {
         video.currentTime = startS;
       }
     };

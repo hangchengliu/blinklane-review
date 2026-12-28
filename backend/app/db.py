@@ -138,6 +138,13 @@ def init_db(db_path: Path | None = None) -> None:
 def _migrate(conn: sqlite3.Connection) -> None:
     _add_column(conn, "events", "plate", "TEXT NOT NULL DEFAULT ''")
     _add_column(conn, "event_reviews", "plate", "TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_jobs_one_active_per_session
+        ON analysis_jobs(session_id)
+        WHERE status IN ('queued', 'running')
+        """
+    )
 
 
 def _add_column(conn: sqlite3.Connection, table: str, column: str, declaration: str) -> None:
